@@ -77,10 +77,10 @@ services:
     restart: unless-stopped
 ```
 
-Two things that trip people up: the GHCR package must be **public** (GitHub →
-your profile → Packages → the package → Package settings → Change visibility),
-otherwise TrueNAS cannot pull it without registry credentials. And `/mnt/...`
-must already exist on the host; point it at a dataset you can see in the UI.
+The image tag is public, so it pulls anonymously. If a pull ever fails with
+`401 unauthorized`, check GitHub → your profile → Packages → `divergencemeter`
+→ Package settings → Visibility. The `/mnt/...` path must already exist on the
+host; point it at a dataset you can see in the UI.
 
 ### Differences from upstream
 
