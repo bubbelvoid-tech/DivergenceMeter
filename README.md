@@ -29,6 +29,11 @@ pulls live headlines from the internet.
 - Estimates the worldline with the equations below.
 - Adds a **conflict monitor**: separate conventional-war and nuclear-war risk
   estimates with a likely time window, computed from the same headlines.
+- Scores with weighted phrases (not single keywords), ignores non-escalation
+  contexts (`war on drugs`, military drills, podcasts), decays stories by age
+  and credits events reported by several independent outlets.
+- Shows the live **Doomsday Clock** seconds-to-midnight from the Bulletin of the
+  Atomic Scientists, re-read every 6 hours.
 - Serves the upstream site and the API on one origin.
 
 ```bash

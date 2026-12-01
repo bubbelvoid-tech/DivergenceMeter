@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import os
 import re
 import sqlite3
@@ -77,11 +78,7 @@ SEVERE = {"war", "nuclear", "killed", "death", "dead", "earthquake", "invasion",
           "crisis", "explosion", "missile", "hostage", "crash", "disaster"}
 
 # Separate escalation counters; these do not feed the divergence update.
-WAR_TERMS = set("war invasion invade troops missile airstrike offensive ceasefire conflict army artillery "
-                "casualties mobilize military frontline shelling combat killed battle".split())
-NUKE_TERMS = set("nuclear atomic uranium enrichment warhead icbm plutonium radiation reactor meltdown "
-                 "fallout ballistic".split())
-NUKE_PHRASES = ("nuclear weapon", "nuclear strike", "dirty bomb", "atomic bomb", "nuclear test")
+SCORING_VERSION = "3"  # bump when the risk formula changes; history is rebuilt
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS articles(
@@ -229,6 +226,7 @@ def refresh() -> bool:
                   (datetime.now(timezone.utc).isoformat(timespec="seconds"),))
         log(f"{new} new articles, worldline {d:.6f}")
     try:
+        refresh_doomsday()
         save_conflict()
     except Exception as e:
         log(f"conflict snapshot failed: {e}")
@@ -341,11 +339,6 @@ def plot_html(div_rows, risk_rows) -> str:
     parts.append("</body></html>")
     return "".join(parts)
 
-def _hits(text: str, terms: set[str]) -> int:
-    n = len(set(re.findall(r"[a-z]{3,}", text)) & terms)
-    return n + sum(1 for p in NUKE_PHRASES if p in text)
-
-
 STOPWORDS = set("the a an of to in for on and or with at by from as is are was were be been it its this "
                 "that after before over under amid into says said new will can could may not has have had".split())
 
@@ -372,20 +365,97 @@ def _clusters(items: list[dict]) -> list[list[dict]]:
     return [members for _, members in groups]
 
 
-def _drivers(items: list[dict], terms: set[str]) -> tuple[float, int, list[dict]]:
+# Escalation scoring. Weighted phrases instead of single keywords: "war" alone is
+# ambiguous ("war on drugs"), while "airstrike" almost never is.
+WAR_PATTERNS = (
+    (3.0, r"\b(?:airstrikes?|air raids?|missile strikes?|drone strikes?|shelling|bombardment|"
+          r"ground offensive|invasion|invaded|artillery)\b"),
+    (2.5, r"\bwar\b"),
+    (2.0, r"\b(?:battles?|front ?line|combat|clashes|firefight|ambush|siege)\b"),
+    (1.5, r"\b(?:kill(?:ed|s|ing)?|dead|deaths|casualties|massacre|atrocit\w+|corpses?)\b"),
+    (1.2, r"\b(?:troops|soldiers|military|army|deploy\w+|reinforc\w+|mobiliz\w+|conscription)\b"),
+    (0.8, r"\b(?:threaten\w*|ultimatum|escalat\w+|retaliat\w+|warns?)\b"),
+)
+NUKE_PATTERNS = (
+    (5.0, r"\b(?:nuclear (?:strike|attack|war|detonation|explosion|test)|atomic bomb|atom bomb|"
+          r"dirty bomb|warhead detonat\w*)\b"),
+    (2.5, r"\b(?:nuclear (?:weapons?|warheads?|arsenal|missiles?|submarines?|bombers?|program\w*)|"
+          r"icbm|ballistic missiles?|uranium enrichment|plutonium|enrichment plant)\b"),
+    (1.0, r"\b(?:nuclear (?:threat|risk|escalation|deal|talks|treaty|ban|deterren\w+|doctrine)|"
+          r"doomsday clock)\b"),
+    (0.5, r"\b(?:nuclear (?:power|energy|plant|reactor|waste|medicine|accident)|"
+          r"reactor (?:meltdown|accident)|meltdown at)\b"),
+)
+# Alarming-looking phrases that are not escalation; removed before matching.
+FALSE_ALARM = re.compile(
+    r"\b(?:war on (?:drugs?|poverty|traffic|cancer)|trade war|price war|bidding war|culture war|"
+    r"turf war|star wars|war of words|cold war|world war|post-?war|pre-?war|"
+    r"drone (?:display|show|light show|racing)|"
+    r"war (?:film|movie|game|museum|memorial|documentary|anniversary))\b")
+# Contexts that report on conflict without being new escalation.
+SOFT_CONTEXT = re.compile(
+    r"\b(?:drills?|exercise|simulat\w+|rehears\w+|wargames?|war games?|tabletop|podcast|quiz|"
+    r"explainer|opinion|editorial|review|documentary|film|movie|series|video game|book|"
+    r"anniversary|ceremony|museum|memorial|spending|budget|procurement|arms deal|"
+    r"defen[cs]e industry)\b")
+DEESCALATION = re.compile(r"\b(?:ceasefire|truce|peace talks|armistice|de-?escalat\w+)\b")
+
+# Satiation constants, one per counter: conflict vocabulary is far denser than
+# nuclear vocabulary, so a shared scale would pin war at 99% or nuclear at 3%.
+RISK_TAU = {"war": 140.0, "nuclear": 40.0}
+
+
+def _item(title: str, content: str, published: str, impact: float,
+          source: str = "", link: str = "") -> dict:
+    return {
+        "title": title, "source": source, "link": link, "published": published,
+        "impact": impact or 0.5,
+        "title_l": FALSE_ALARM.sub(" ", (title or "").lower()),
+        "body_l": FALSE_ALARM.sub(" ", (content or "").lower()),
+        "tokens": _tokens(title or ""),
+    }
+
+
+def _score_text(text: str, patterns) -> tuple[float, int]:
+    score, matched = 0.0, 0
+    for weight, rx in patterns:
+        if re.search(rx, text):
+            score += weight
+            matched += 1
+    return score, matched
+
+
+def _story_score(item: dict, patterns) -> tuple[float, int]:
+    """Headline counts more than body text; reportage context dampens the score."""
+    ts, tm = _score_text(item["title_l"], patterns)
+    bs, bm = _score_text(item["body_l"], patterns)
+    score = ts * 1.5 + bs * 0.5
+    matched = tm + bm
+    if SOFT_CONTEXT.search(item["title_l"]):
+        score *= 0.35
+    if DEESCALATION.search(item["title_l"]):
+        score *= 0.6
+    return score, matched
+
+
+def _drivers(items: list[dict], patterns) -> tuple[float, int, list[dict]]:
     total, drivers = 0.0, []
     for members in _clusters(items):
-        hits = max(min(_hits(m["text"], terms), 3) for m in members)
-        if not hits:
+        scored = [(max(0.0, _story_score(m, patterns)[0]) * m["decay"], m) for m in members]
+        best = max(scored, key=lambda s: s[0])
+        if best[0] <= 0:
             continue
-        top = max(members, key=lambda m: (m["impact"], m["published"]))
-        total += hits * top["impact"]
+        outlets = len({m["source"] for m in members if m["source"]}) or 1
+        # Independent outlets reporting the same event make the signal stronger.
+        total += best[0] * (1 + 0.12 * math.log(outlets))
+        top = best[1]
         drivers.append({
             "title": top["title"], "source": top["source"], "link": top["link"],
             "published": top["published"], "impact": round(top["impact"], 3),
-            "matches": hits, "outlets": len(members),
+            "matches": _story_score(top, patterns)[1], "outlets": outlets,
+            "score": round(best[0], 2),
         })
-    drivers.sort(key=lambda d: d["matches"] * d["impact"], reverse=True)
+    drivers.sort(key=lambda d: d["score"], reverse=True)
     return total, len(drivers), drivers[:5]
 
 
@@ -396,19 +466,14 @@ def conflict(at: datetime | None = None) -> dict:
         rows = c.execute("SELECT title,content,published,impact,source,link FROM articles").fetchall()
         last = c.execute("SELECT v FROM meta WHERE k='last_refresh'").fetchone()
     recent, prev = [], []
-    for title, content, published, impact, source, link in rows:
+    for item in (_item(*r) for r in rows):
         try:
-            age = (now - datetime.fromisoformat(published)).total_seconds() / 86400
+            age = (now - datetime.fromisoformat(item["published"])).total_seconds() / 86400
         except (TypeError, ValueError):
             age = 3.0
-        if age < 0 and at is not None:  # no future headlines in a historical snapshot
-            continue
-        item = {
-            "title": title, "source": source or "", "link": link or "",
-            "published": published, "impact": impact or 0.5,
-            "text": f"{title} {content or ''}".lower(),
-            "tokens": _tokens(title),
-        }
+        if age < 0:
+            continue  # no future headlines in a live or historical snapshot
+        item["decay"] = math.exp(-age / 10)  # a week-old story matters half as much
         if age <= 7:
             recent.append(item)
         elif age <= 14:
@@ -416,12 +481,14 @@ def conflict(at: datetime | None = None) -> dict:
 
     out = {"sample_size": len(recent),
            "data_updated": last[0] if last else None,
-           "updated": now.isoformat(timespec="seconds")}
-    for key, terms in (("war", WAR_TERMS), ("nuclear", NUKE_TERMS)):
-        a, signals, drivers = _drivers(recent, terms)
-        b, _, _ = _drivers(prev, terms)
-        risk = min(0.99, 0.03 + a / (a + 12))
-        trend = "rising" if a > 1.5 * b + 0.5 else "falling" if a < 0.6 * b else "steady"
+           "updated": now.isoformat(timespec="seconds"),
+           "doomsday": doomsday()}
+    for key, patterns in (("war", WAR_PATTERNS), ("nuclear", NUKE_PATTERNS)):
+        a, signals, drivers = _drivers(recent, patterns)
+        b, _, _ = _drivers(prev, patterns)
+        risk = 0.02 + 0.96 * (1 - math.exp(-a / RISK_TAU[key]))
+        risk = min(0.99, max(0.02, risk))
+        trend = "rising" if a > 1.5 * b + 3 else "falling" if a < 0.6 * b else "steady"
         out[key] = {
             "risk": round(risk, 3),
             "percent": round(risk * 100),
@@ -435,6 +502,52 @@ def conflict(at: datetime | None = None) -> dict:
     return out
 
 
+DOOMSDAY_URL = "https://thebulletin.org/doomsday-clock/current-time/"
+
+
+def fetch_doomsday() -> dict | None:
+    """Live 'seconds to midnight' from the Bulletin of the Atomic Scientists."""
+    try:
+        req = urllib.request.Request(DOOMSDAY_URL, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            page = r.read().decode("utf-8", "ignore")
+    except Exception as e:
+        log(f"doomsday clock fetch failed: {e}")
+        return None
+    m = re.search(r"It is (\d+)\s*(seconds?|minutes?)\s+to midnight", page, re.I)
+    if not m:
+        log("doomsday clock page changed; keeping cached value")
+        return None
+    seconds = int(m.group(1)) * (60 if m.group(2).lower().startswith("min") else 1)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    data = {"seconds": seconds, "label": f"{seconds}s to midnight", "fetched_at": now,
+            "source": "Bulletin of the Atomic Scientists", "url": "https://thebulletin.org/doomsday-clock/"}
+    with conn() as c:
+        c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('doomsday',?)", (json.dumps(data),))
+    log(f"doomsday clock: {seconds}s to midnight")
+    return data
+
+
+def doomsday() -> dict | None:
+    with conn() as c:
+        row = c.execute("SELECT v FROM meta WHERE k='doomsday'").fetchone()
+    try:
+        return json.loads(row[0]) if row else None
+    except (TypeError, ValueError):
+        return None
+
+
+def refresh_doomsday(max_age_hours: int = 6) -> None:
+    cached = doomsday()
+    try:
+        age = (datetime.now(timezone.utc)
+               - datetime.fromisoformat(cached["fetched_at"])).total_seconds() / 3600
+    except (TypeError, KeyError, ValueError):
+        age = 1e9
+    if age >= max_age_hours:
+        fetch_doomsday()
+
+
 def save_conflict() -> None:
     c = conflict()
     with conn() as db:
@@ -442,21 +555,13 @@ def save_conflict() -> None:
                    (c["updated"], c["war"]["risk"], c["nuclear"]["risk"], c["sample_size"]))
 
 
-def backfill_conflict(days: int = 14) -> None:
-    """One daily point per day with data, so the sparkline is not empty on first run."""
+def reset_conflict_history() -> None:
+    """Values from an older formula are not comparable to live ones; drop them once."""
     with conn() as db:
-        if db.execute("SELECT COUNT(*) FROM conflict_history").fetchone()[0] >= 3:
-            return
-    now = datetime.now(timezone.utc)
-    for d in range(days, 0, -1):
-        at = (now - timedelta(days=d)).replace(hour=9, minute=0, second=0, microsecond=0)
-        c = conflict(at)
-        if c["sample_size"] < 5:
-            continue
-        with conn() as db:
-            db.execute("INSERT OR REPLACE INTO conflict_history(ts,war,nuclear,sample_size) VALUES(?,?,?,?)",
-                       (at.isoformat(timespec="seconds"), c["war"]["risk"], c["nuclear"]["risk"],
-                        c["sample_size"]))
+        row = db.execute("SELECT v FROM meta WHERE k='scoring'").fetchone()
+        if not row or row[0] != SCORING_VERSION:
+            db.execute("DELETE FROM conflict_history")
+            db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('scoring',?)", (SCORING_VERSION,))
 
 
 CONTENT_TYPES = {
@@ -521,7 +626,7 @@ CONFLICT_JS = r"""
     return d.drivers.map(function (x) {
       return '<div style="margin-top:6px;padding-top:6px;border-top:1px solid #1c1c1c">' +
         '<div style="color:#bbb">' + esc(x.title) + '</div>' +
-        '<div style="color:#666">' + esc(x.source) + ' \u00b7 ' + x.matches + ' hit' +
+        '<div style="color:#666">' + esc(x.source) + ' \u00b7 ' + x.matches + ' signal' +
         (x.matches === 1 ? '' : 's') + ' \u00b7 ' + x.outlets + ' outlet' +
         (x.outlets === 1 ? '' : 's') + '</div></div>';
     }).join('');
@@ -552,10 +657,21 @@ CONFLICT_JS = r"""
       (collapsed ? '\u25B8' : '\u25BE') + ' LIVE</span></div>';
   }
 
+  function doomsday(dd) {
+    if (!dd || !dd.seconds) return '';
+    var c = dd.seconds <= 90 ? '#e05a4f' : '#e8b23a';
+    return '<div style="margin-top:10px;padding-top:8px;border-top:1px solid #2a2a2a">' +
+      '<div style="display:flex;justify-content:space-between;align-items:baseline">' +
+      '<span style="letter-spacing:1px">DOOMSDAY CLOCK</span>' +
+      '<span style="color:' + c + ';font-size:16px">' + dd.seconds + 's</span></div>' +
+      '<div style="color:#888">to midnight \u00b7 ' + esc(dd.source) + '</div></div>';
+  }
+
   function render(d) {
     var when = d.data_updated ? new Date(d.data_updated).toLocaleTimeString() : 'waiting';
     box.innerHTML = head() + (collapsed ? '' :
       card('war', d.war, d.history) + card('nuclear', d.nuclear, d.history) +
+      doomsday(d.doomsday) +
       '<div style="margin-top:8px;color:#555">' + d.sample_size +
       ' headlines \u00b7 updated ' + when + '</div>');
   }
@@ -564,7 +680,8 @@ CONFLICT_JS = r"""
     fetch('/api/conflict', { cache: 'no-store' }).then(function (r) {
       return r.json();
     }).then(function (d) {
-      var sig = JSON.stringify([d.war.risk, d.nuclear.risk, d.data_updated, d.history]);
+      var sig = JSON.stringify([d.war.risk, d.nuclear.risk, d.data_updated, d.history,
+        d.doomsday && d.doomsday.seconds]);
       if (sig === last) return;
       last = sig;
       lastData = d;
@@ -690,10 +807,29 @@ def self_test() -> None:
     c = _tokens("Earthquake strikes Chile coast")
     assert _same_story(a, b), "similar headlines must cluster"
     assert not _same_story(a, c), "unrelated headlines must not cluster"
-    item = {"title": "x", "source": "s", "link": "", "published": "", "impact": 0.5,
-            "text": "war attack troops", "tokens": _tokens("x")}
-    total, signals, drivers = _drivers([item], WAR_TERMS)
-    assert total > 0 and signals == 1 and drivers[0]["outlets"] == 1
+
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def story(title: str, body: str = "") -> dict:
+        it = _item(title, body, now, 0.6, "Feed")
+        it["decay"] = 1.0
+        return it
+
+    def score(title: str, patterns=WAR_PATTERNS) -> float:
+        return _story_score(story(title), patterns)[0]
+
+    assert score("Airstrike kills 12 in northern Gaza") > 5, "kinetic report must score"
+    assert score("War on drugs escalates in the Philippines") < 2, "'war on drugs' is not war"
+    assert score("Drone light display dazzles onlookers") == 0, "drone show is not a strike"
+    assert score("Military drills simulate a beach landing") < \
+        score("Military offensive captures the beach"), "drills must weigh less than fighting"
+    assert score("Russia tests nuclear weapon", NUKE_PATTERNS) > \
+        score("Nuclear power plant extends its life", NUKE_PATTERNS), "fuel is not a warhead"
+    assert score("Talks aim to curb nuclear weapons", NUKE_PATTERNS) < \
+        score("Nuclear strike destroys city", NUKE_PATTERNS), "diplomacy must not top an attack"
+
+    total, signals, drivers = _drivers([story("Airstrike kills 12 in northern Gaza")], WAR_PATTERNS)
+    assert total > 0 and signals == 1 and drivers[0]["outlets"] == 1, "driver summary must work"
     print("self-test ok")
 
 
@@ -715,8 +851,9 @@ def main() -> None:
 
     init_db()
     if not args.offline:
+        refresh_doomsday()
+        reset_conflict_history()
         refresh()  # first paint has data instead of an empty table
-        backfill_conflict()
 
         def loop():
             while True:
