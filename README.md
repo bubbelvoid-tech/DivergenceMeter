@@ -50,6 +50,38 @@ bash dm-one.sh
 API: `/api/divergence`, `/api/news`, `/api/plot`, `/api/conflict`.
 Runtime data and logs stay in `data/` (gitignored).
 
+### Docker / NAS
+
+```bash
+docker build -t divergence-meter .
+docker run -d --name divergence-meter -p 8000:8000 \
+  -v "$PWD/data:/app/data" --restart unless-stopped divergence-meter
+```
+
+or `docker compose up -d`. The image listens on `0.0.0.0:8000`, keeps its
+database in `/app/data`, and publishes to
+`ghcr.io/bubbelvoid-tech/divergencemeter:latest` on every push to `main` by
+`.github/workflows/container.yml`. A bare `docker run` without the volume loses
+its history when the container is replaced.
+
+TrueNAS SCALE (Apps → Discover → Custom App → Install via YAML):
+
+```yaml
+services:
+  divergence-meter:
+    image: ghcr.io/bubbelvoid-tech/divergencemeter:latest
+    ports:
+      - "8000:8000"
+    volumes:
+      - /mnt/tank/apps/divergence/data:/app/data
+    restart: unless-stopped
+```
+
+Two things that trip people up: the GHCR package must be **public** (GitHub →
+your profile → Packages → the package → Package settings → Change visibility),
+otherwise TrueNAS cannot pull it without registry credentials. And `/mnt/...`
+must already exist on the host; point it at a dataset you can see in the UI.
+
 ### Differences from upstream
 
 - Local backend implementing the equations below; the original server was not published.

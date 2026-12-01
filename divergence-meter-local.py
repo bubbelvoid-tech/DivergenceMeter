@@ -700,6 +700,8 @@ def self_test() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Fully local DivergenceMeter")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)))
+    ap.add_argument("--bind", default=os.environ.get("BIND", "127.0.0.1"),
+                    help="address to listen on (use 0.0.0.0 in a container)")
     ap.add_argument("--offline", action="store_true", help="serve cached data, skip RSS")
     ap.add_argument("--self-test", action="store_true", help="check clustering and scoring")
     args = ap.parse_args()
@@ -726,8 +728,8 @@ def main() -> None:
 
         threading.Thread(target=loop, daemon=True).start()
 
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    log(f"local worldline meter: http://localhost:{args.port}  (ctrl-c to stop)")
+    srv = ThreadingHTTPServer((args.bind, args.port), Handler)
+    log(f"local worldline meter: http://{args.bind}:{args.port}  (ctrl-c to stop)")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

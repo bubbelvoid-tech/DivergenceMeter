@@ -1,0 +1,9 @@
+services:
+  divergence-meter:
+    image: ghcr.io/bubbelvoid-tech/divergencemeter:latest
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

@@ -1,0 +1,7 @@
+.git
+data
+*.pid
+.venv
+__pycache__
+*.pyc
+docker-compose.yml
