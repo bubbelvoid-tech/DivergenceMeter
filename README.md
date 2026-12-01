@@ -70,6 +70,7 @@ TrueNAS SCALE (Apps → Discover → Custom App → Install via YAML):
 services:
   divergence-meter:
     image: ghcr.io/bubbelvoid-tech/divergencemeter:latest
+    pull_policy: always
     ports:
       - "8000:8000"
     volumes:
@@ -77,10 +78,32 @@ services:
     restart: unless-stopped
 ```
 
+`pull_policy: always` matters: without it a redeploy reuses the image already on
+disk, so updates silently do nothing.
+
 The image tag is public, so it pulls anonymously. If a pull ever fails with
 `401 unauthorized`, check GitHub → your profile → Packages → `divergencemeter`
 → Package settings → Visibility. The `/mnt/...` path must already exist on the
 host; point it at a dataset you can see in the UI.
+
+### Updating a running install
+
+Code changes travel as a new image; the database lives in the mounted dataset,
+so history survives. Every push to `main` rebuilds `:latest` in ~1 minute.
+
+Apply it to TrueNAS: *Apps → divergence-meter → Edit → Save*. That recreates
+the app and, with `pull_policy: always`, fetches the new image. Or from the
+TrueNAS shell:
+
+```bash
+docker pull ghcr.io/bubbelvoid-tech/divergencemeter:latest
+```
+
+then *Stop → Start* the app in the UI.
+
+Non-container installs update with `git pull` inside the checkout, then
+`./setup-divergence-meter.sh stop && ./setup-divergence-meter.sh start`.
+`dm-one.sh` already pulls on every run.
 
 ### Differences from upstream
 
