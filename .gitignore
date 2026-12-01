@@ -172,3 +172,7 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# Local backend runtime data (news cache, worldline history, logs)
+data/
+*.pid

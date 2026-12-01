@@ -19,6 +19,46 @@ Analyzing real-world news, tries to estimate the current divergence value of the
 - [Python Example](https://github.com/FrancescoCaracciolo/DivergenceMeter/blob/main/src/client/client.py)
 - [Credits](#credits)
 
+## Run it locally (this fork)
+
+This fork replaces the public API with a self-hosted backend. The server is
+stdlib-only Python: no build step, no pip install, no external service. It still
+pulls live headlines from the internet.
+
+- Fetches 9 world/science RSS feeds every 15 minutes into `data/divergence.db`.
+- Estimates the worldline with the equations below.
+- Adds a **conflict monitor**: separate conventional-war and nuclear-war risk
+  estimates with a likely time window, computed from the same headlines.
+- Serves the upstream site and the API on one origin.
+
+```bash
+./setup-divergence-meter.sh up       # foreground, ctrl-c to stop
+./setup-divergence-meter.sh start    # detached (survives the terminal)
+./setup-divergence-meter.sh status
+./setup-divergence-meter.sh stop
+```
+
+Open <http://localhost:8000>. Pass `--port 9000` to change the port, or
+`--offline` to serve cached data without fetching.
+
+One-file install on another machine (needs `bash`, `git`, `python3`, internet):
+
+```bash
+bash dm-one.sh
+```
+
+API: `/api/divergence`, `/api/news`, `/api/plot`, `/api/conflict`.
+Runtime data and logs stay in `data/` (gitignored).
+
+### Differences from upstream
+
+- Local backend implementing the equations below; the original server was not published.
+- Conflict monitor and its history.
+- `/api/plot` is a self-contained SVG chart (no Plotly CDN).
+- Feed scoring and story clustering are heuristics, not a forecast.
+
+Upstream is GPLv3 and this fork stays GPLv3. See [LICENSE](LICENSE).
+
 ## Features
 
 - <img alt="Digit 0" class="digit" src="https://divergence.nyarchlinux.moe/images/11.gif" width="5px" /> <img alt="Digit 0" class="digit" src="https://divergence.nyarchlinux.moe/images/12.gif" width="5px" /> The website can be visited at <a href="https://divergence.nyarchlinux.moe">https://divergence.nyarchlinux.moe</a>. 
